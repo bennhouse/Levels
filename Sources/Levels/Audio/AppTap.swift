@@ -180,7 +180,8 @@ final class AppTap {
         HAL.get(aggregateID, HAL.address(kAudioDevicePropertyNominalSampleRate), default: 0)
     }
 
-    private func stop() {
+    /// Tears down the tap and its aggregate device (also done by deinit; safe to call twice).
+    func stop() {
         if aggregateID != kAudioObjectUnknown {
             if let procID {
                 AudioDeviceStop(aggregateID, procID)

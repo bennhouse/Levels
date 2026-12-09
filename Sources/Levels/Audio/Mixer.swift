@@ -383,7 +383,9 @@ final class Mixer: ObservableObject {
         let request = PendingTap(processes: processes, outputUID: outputUID, gain: gain)
         pending[key] = request
         tapQueue.async { [weak self] in
-            let result = Result { try AppTap(processes: processes, outputUID: outputUID, gain: gain) }
+            // Built silent: its gain is set on the main queue together with the old tap's fade,
+            // so the two never play at full level at once.
+            let result = Result { try AppTap(processes: processes, outputUID: outputUID, gain: 0) }
             DispatchQueue.main.async {
                 guard let self, let current = self.pending[key], current.id == request.id else {
                     // No longer wanted (the app quit, or another tap was asked for meanwhile).
@@ -403,9 +405,9 @@ final class Mixer: ObservableObject {
         }
     }
 
-    /// Lets a tap go on `tapQueue`, where its tap and aggregate device are torn down.
+    /// Tears a tap down on `tapQueue` (Core Audio takes a moment to remove its aggregate device).
     private func dispose(_ tap: AppTap) {
-        tapQueue.async { withExtendedLifetime(tap) {} }
+        tapQueue.async { tap.stop() }
     }
 
     /// Taps on their way out: faded to silence for a moment before they go, so a tap replaced
