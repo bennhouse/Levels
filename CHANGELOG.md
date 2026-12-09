@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3
+
+- App taps are built and taken down in the background, so the panel never stutters when an app starts or stops playing. A tap that is no longer wanted by the time it is ready is dropped.
+- Launch at Login is no longer turned on by itself at first launch: it is the menu item's to choose.
+
 ## 1.2
 
 - Logic Pro (Creator Studio included), MainStage, GarageBand and other music apps (Ableton Live, Pro Tools, Cubase, Reaper, Bitwig, Studio One…) are never tapped or listed: their sound goes straight to the audio interface with no added delay, and Levels never sits between them and the device. Any other app can be bypassed from its row's right-click menu; Settings lists them and takes them back.
