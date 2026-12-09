@@ -30,7 +30,8 @@ enum HAL {
         var result = value
         var size = UInt32(MemoryLayout<T>.size)
         guard AudioObjectHasProperty(object, &a),
-              AudioObjectGetPropertyData(object, &a, 0, nil, &size, &result) == noErr else { return value }
+              withUnsafeMutableBytes(of: &result, { AudioObjectGetPropertyData(object, &a, 0, nil, &size, $0.baseAddress!) }) == noErr
+        else { return value }
         return result
     }
 
@@ -38,7 +39,7 @@ enum HAL {
     static func set<T>(_ object: AudioObjectID, _ address: AudioObjectPropertyAddress, _ value: T) -> Bool {
         var a = address
         var v = value
-        return AudioObjectSetPropertyData(object, &a, 0, nil, UInt32(MemoryLayout<T>.size), &v) == noErr
+        return withUnsafeBytes(of: &v) { AudioObjectSetPropertyData(object, &a, 0, nil, UInt32($0.count), $0.baseAddress!) } == noErr
     }
 
     static func array<T>(_ object: AudioObjectID, _ address: AudioObjectPropertyAddress, of type: T.Type,

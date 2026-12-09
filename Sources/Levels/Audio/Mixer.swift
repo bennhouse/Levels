@@ -175,6 +175,8 @@ final class Mixer: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
 
     func stop() {
+        // On quit: torn down right away (macOS would remove these private taps anyway).
+        pending.removeAll()
         taps.removeAll()
     }
 
@@ -316,7 +318,7 @@ final class Mixer: ObservableObject {
             if changed || g.playing { applyTap(for: entry) }
         }
         // Apps that quit: their taps go with them.
-        for key in byKey.keys { taps[key] = nil }
+        for key in byKey.keys { replaceTap(key, with: nil) }
         result.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         if result.map(\.key) != entries.map(\.key) {
             entries = result
@@ -353,15 +355,57 @@ final class Mixer: ObservableObject {
         guard let target else { replaceTap(entry.key, with: nil); return }
         let gain = Float(s.muted ? 0 : s.volume)
         if let tap = taps[entry.key], tap.processes == entry.processes, tap.outputUID == target {
+            pending[entry.key] = nil
             tap.gain = gain
             return
         }
-        do {
-            replaceTap(entry.key, with: try AppTap(processes: entry.processes, outputUID: target, gain: gain))
-        } catch {
-            NSLog("Levels: tap for \(entry.key) failed: \(error)")
-            replaceTap(entry.key, with: nil)
+        createTap(for: entry.key, processes: entry.processes, outputUID: target, gain: gain)
+    }
+
+    /// A tap being built: Core Audio takes a moment to create the tap and its aggregate device,
+    /// so that happens on `tapQueue` and the tap is installed when ready, if still wanted.
+    private struct PendingTap {
+        let processes: [AudioObjectID]
+        let outputUID: String
+        var gain: Float
+        let id = UUID()
+    }
+
+    private var pending: [String: PendingTap] = [:]
+    private let tapQueue = DispatchQueue(label: "Levels.taps", qos: .userInitiated)
+
+    private func createTap(for key: String, processes: [AudioObjectID], outputUID: String, gain: Float) {
+        if var p = pending[key], p.processes == processes, p.outputUID == outputUID {
+            p.gain = gain
+            pending[key] = p
+            return
         }
+        let request = PendingTap(processes: processes, outputUID: outputUID, gain: gain)
+        pending[key] = request
+        tapQueue.async { [weak self] in
+            let result = Result { try AppTap(processes: processes, outputUID: outputUID, gain: gain) }
+            DispatchQueue.main.async {
+                guard let self, let current = self.pending[key], current.id == request.id else {
+                    // No longer wanted (the app quit, or another tap was asked for meanwhile).
+                    if case .success(let tap) = result { self?.dispose(tap) ?? () }
+                    return
+                }
+                self.pending[key] = nil
+                switch result {
+                case .success(let tap):
+                    tap.gain = current.gain
+                    self.replaceTap(key, with: tap)
+                case .failure(let error):
+                    NSLog("Levels: tap for \(key) failed: \(error)")
+                    self.replaceTap(key, with: nil)
+                }
+            }
+        }
+    }
+
+    /// Lets a tap go on `tapQueue`, where its tap and aggregate device are torn down.
+    private func dispose(_ tap: AppTap) {
+        tapQueue.async { withExtendedLifetime(tap) {} }
     }
 
     /// Taps on their way out: faded to silence for a moment before they go, so a tap replaced
@@ -369,16 +413,19 @@ final class Mixer: ObservableObject {
     private var retiring: [AppTap] = []
 
     private func replaceTap(_ key: String, with tap: AppTap?) {
+        if tap == nil { pending[key] = nil }
         guard let old = taps[key] else {
             if let tap { taps[key] = tap }
             return
         }
         taps[key] = tap
-        guard tap != nil else { return }
+        guard tap != nil else { dispose(old); return }
         old.gain = 0
         retiring.append(old)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            self?.retiring.removeAll { $0 === old }
+            guard let self else { return }
+            self.retiring.removeAll { $0 === old }
+            self.dispose(old)
         }
     }
 

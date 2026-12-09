@@ -126,7 +126,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.openPanel() }
             return
         }
-        setUpLaunchAtLoginOnce()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -339,12 +338,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSSound.beep()
             }
         }
-    }
-
-    private func setUpLaunchAtLoginOnce() {
-        let key = "didSetUpLaunchAtLogin"
-        guard !UserDefaults.standard.bool(forKey: key) else { return }
-        UserDefaults.standard.set(true, forKey: key)
-        try? SMAppService.mainApp.register()
     }
 }
