@@ -4,6 +4,8 @@
 
 <h1 align="center">Levels</h1>
 
+<p align="center"><b>Status:</b> Stable · part of <a href="https://github.com/bennhouse">Selfmade Utilities</a></p>
+
 <p align="center">
   A volume mixer for the macOS menu bar:<br>
   your output and input devices, and a volume, mute and output for every app.
