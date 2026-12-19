@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Combine
 import CoreAudio
 import Foundation
@@ -84,7 +85,12 @@ final class Mixer: ObservableObject {
         return proAudioPrefixes.contains { lower.hasPrefix($0) }
     }
 
-    func isBypassed(_ key: String) -> Bool { Self.isProAudio(key) || bypassed[key] != nil }
+    /// Music apps the user took back into Levels (from the menu bar icon's Excluded Apps menu).
+    @Published private(set) var included: Set<String> {
+        didSet { UserDefaults.standard.set(Array(included), forKey: "includedProApps") }
+    }
+
+    func isBypassed(_ key: String) -> Bool { (Self.isProAudio(key) && !included.contains(key)) || bypassed[key] != nil }
 
     /// The highest volume an app can be set to.
     var maxVolume: Double { boost ? 2 : 1 }
@@ -93,6 +99,8 @@ final class Mixer: ObservableObject {
     private let devices: DeviceController
     private var settings: [String: AppSetting]
     private var taps: [String: AppTap] = [:]
+    /// Plays the Levels device (Levels' audio driver, if installed) on the real output.
+    private var driverLoop: DriverLoop?
     private var rowKeys: [String] = []
     private var listeners: [HAL.Listener] = []
     private var processListeners: [AudioObjectID: HAL.Listener] = [:]
@@ -101,13 +109,38 @@ final class Mixer: ObservableObject {
     private var panelVisible = false
     private static let linger: TimeInterval = 30
 
+    /// Excluded apps (music apps, Lume, bypassed apps) that have audio processes. They are tapped,
+    /// only for the equalizer, while it changes the sound; otherwise they play straight to their
+    /// device with no added delay.
+    private struct ExcludedApp {
+        var name: String
+        var path: String?
+        var processes: [AudioObjectID]
+        var playing: Bool
+        var lastPlayed: Date?
+    }
+    private var excluded: [String: ExcludedApp] = [:]
+    /// The equalizer's taps on excluded apps are wanted. Lags the equalizer going flat by the
+    /// filters' glide, so the sound has eased back to flat before it goes back to direct.
+    private var eqTapDevices: Set<String> = []
+    private var eqGeneration = 0
+    private static let eqPrefix = "eq|"
+
     init(devices: DeviceController, live: Bool = true) {
         self.devices = devices
         self.live = live
         showAll = UserDefaults.standard.object(forKey: "showAllApps") as? Bool ?? true
         boost = UserDefaults.standard.bool(forKey: "allowBoost")
-        bypassed = UserDefaults.standard.dictionary(forKey: "bypassedApps") as? [String: String] ?? [:]
-        settings = Self.loadSettings().filter { !Self.isProAudio($0.key) }
+        let byp = UserDefaults.standard.dictionary(forKey: "bypassedApps") as? [String: String] ?? [:]
+        let inc = Set(UserDefaults.standard.stringArray(forKey: "includedProApps") ?? [])
+        bypassed = byp
+        included = inc
+        settings = Self.loadSettings().filter { (!Self.isProAudio($0.key) || inc.contains($0.key)) && byp[$0.key] == nil }
+        // Lume (this suite's audiovisual engine) starts excluded: it plays in time with its picture.
+        if !UserDefaults.standard.bool(forKey: "seededLumeExclusion") {
+            UserDefaults.standard.set(true, forKey: "seededLumeExclusion")
+            bypassed["local.lume.Lume"] = "Lume"
+        }
     }
 
     /// Sample data for snapshots.
@@ -117,6 +150,7 @@ final class Mixer: ObservableObject {
         self.showAll = showAll
         boost = false
         bypassed = [:]
+        included = []
         settings = [:]
         permission = .granted
         for (entry, playing) in entries { entry.isPlaying = playing }
@@ -127,6 +161,7 @@ final class Mixer: ObservableObject {
     func start() {
         guard live else { return }
         permission = AudioPermission.state
+        findInstalledProApps()
         if let l = HAL.listen(HAL.system, HAL.address(kAudioHardwarePropertyProcessObjectList), { [weak self] in self?.scheduleRefresh() }) {
             listeners.append(l)
         }
@@ -135,7 +170,7 @@ final class Mixer: ObservableObject {
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.scheduleRefresh() }
         }
         devices.$defaultOutput.removeDuplicates().dropFirst().sink { [weak self] _ in
-            DispatchQueue.main.async { self?.syncTaps() }
+            DispatchQueue.main.async { self?.syncTaps(); self?.syncDriverLoop() }
         }.store(in: &cancellables)
         devices.$outputs.removeDuplicates().dropFirst().sink { [weak self] _ in
             DispatchQueue.main.async { self?.syncTaps() }
@@ -144,9 +179,20 @@ final class Mixer: ObservableObject {
         lingerTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.syncTaps()
+            self.syncDriverLoop()
             self.updateRows(prune: false)
         }
+        // The equalizer: changing the sound needs the permission, and taps on the excluded apps.
+        // Each output device has its own; the panel shows the system output's.
+        Equalizer.shared.select(device: devices.defaultOutput?.uid)
+        devices.$defaultOutput.sink { output in
+            DispatchQueue.main.async { Equalizer.shared.select(device: output?.uid) }
+        }.store(in: &cancellables)
+        Equalizer.shared.$activeDevices.removeDuplicates().sink { [weak self] active in
+            DispatchQueue.main.async { self?.equalizerChanged(active) }
+        }.store(in: &cancellables)
         refresh()
+        syncDriverLoop()
         if let path = ProcessInfo.processInfo.environment["LEVELS_METER_LOG"] {
             // Development aid: once a second, every app and the levels through its tap.
             Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -156,9 +202,23 @@ final class Mixer: ObservableObject {
                     var line = "\(e.key) [\(e.name)] playing \(e.isPlaying) procs \(e.processes) vol \(e.setting.volume) muted \(e.setting.muted) out \(e.setting.outputUID ?? "system")"
                     if let tap = self.taps[e.key] {
                         let m = tap.readMeter()
-                        line += String(format: " TAP gain %.2f in %.4f out %.4f -> %@", tap.gain, m.input, m.output, tap.outputUID)
+                        line += String(format: " TAP gain %.2f in %.4f out %.4f underruns %.0f -> %@", tap.gain, m.input, m.output, tap.delayParts.underruns, tap.outputUID)
                     }
                     lines.append(line)
+                }
+                for (key, app) in self.excluded {
+                    var line = "excluded \(key) playing \(app.playing) procs \(app.processes)"
+                    if let tap = self.taps[Mixer.eqPrefix + key] {
+                        let m = tap.readMeter()
+                        line += String(format: " EQ TAP in %.4f out %.4f underruns %.0f -> %@", m.input, m.output, tap.delayParts.underruns, tap.outputUID)
+                    }
+                    lines.append(line)
+                }
+                if let loop = self.driverLoop {
+                    let m = loop.readMeter()
+                    let d = loop.delayParts
+                    lines.append(String(format: "driver loop -> %@ in %.4f out %.4f delay %.0f frames underruns %.0f",
+                                        loop.outputUID, m.input, m.output, d.inputAge + d.ring + d.outputAhead, d.underruns))
                 }
                 if let handle = FileHandle(forWritingAtPath: path) ?? {
                     FileManager.default.createFile(atPath: path, contents: nil)
@@ -174,7 +234,47 @@ final class Mixer: ObservableObject {
 
     private var cancellables: Set<AnyCancellable> = []
 
+    // MARK: Driver
+
+    /// The device the Levels device plays on: the system output, or, while the system output is
+    /// the Levels device itself, the last other one.
+    private var driverTargetUID: String? {
+        get { UserDefaults.standard.string(forKey: "driverTarget") }
+        set { UserDefaults.standard.set(newValue, forKey: "driverTarget") }
+    }
+
+    /// Runs the Levels device's loop to the right output while the driver is installed.
+    func syncDriverLoop() {
+        guard live else { return }
+        guard DriverLoop.driverDevice != nil else {
+            driverLoop = nil
+            return
+        }
+        // macOS hands the Levels device's input only to apps allowed to use the microphone.
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: break
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                if granted { DispatchQueue.main.async { self?.syncDriverLoop() } }
+            }
+            return
+        default:
+            driverLoop = nil
+            return
+        }
+        if let uid = devices.defaultOutput?.uid, uid != DriverLoop.deviceUID { driverTargetUID = uid }
+        guard let target = driverTargetUID, HAL.deviceID(forUID: target) != nil else {
+            driverLoop = nil
+            return
+        }
+        if let loop = driverLoop, loop.outputUID == target,
+           loop.rate == HAL.get(loop.outputID, HAL.address(kAudioDevicePropertyNominalSampleRate), default: 0.0) { return }
+        driverLoop = nil
+        driverLoop = try? DriverLoop(outputUID: target)
+    }
+
     func stop() {
+        driverLoop = nil
         // On quit: torn down right away (macOS would remove these private taps anyway).
         pending.removeAll()
         taps.removeAll()
@@ -260,7 +360,134 @@ final class Mixer: ObservableObject {
 
     func removeBypass(_ key: String) {
         bypassed[key] = nil
+        if Self.isProAudio(key) { included.insert(key) }
+        replaceTap(Self.eqPrefix + key, with: nil)
         refresh()
+    }
+
+    /// One app of the Excluded Apps menu.
+    struct ExclusionItem {
+        let key: String
+        let name: String
+        let icon: NSImage?
+        let excluded: Bool
+    }
+
+    /// The apps that play sound (or that are excluded), checked when excluded, by name.
+    var exclusionItems: [ExclusionItem] {
+        var items: [String: ExclusionItem] = [:]
+        for e in entries { items[e.key] = ExclusionItem(key: e.key, name: e.name, icon: e.icon, excluded: false) }
+        for (key, app) in excluded {
+            items[key] = ExclusionItem(key: key, name: app.name, icon: app.path.map { NSWorkspace.shared.icon(forFile: $0) }, excluded: true)
+        }
+        for (key, name) in bypassed where items[key] == nil {
+            let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: key)
+            items[key] = ExclusionItem(key: key, name: name, icon: url.map { NSWorkspace.shared.icon(forFile: $0.path) }, excluded: true)
+        }
+        // The music apps excluded by default, installed but not playing (checked unless taken back).
+        for app in installedProApps where items[app.key] == nil {
+            items[app.key] = ExclusionItem(key: app.key, name: app.name, icon: NSWorkspace.shared.icon(forFile: app.path),
+                                           excluded: isBypassed(app.key))
+        }
+        return items.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// Installed apps matching `proAudioPrefixes`, found once in the background.
+    private var installedProApps: [(key: String, name: String, path: String)] = []
+
+    private func findInstalledProApps() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let fm = FileManager.default
+            var found: [String: (key: String, name: String, path: String)] = [:]
+            let roots = ["/Applications", "/System/Applications", fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
+            func visit(_ dir: String, depth: Int) {
+                for item in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] {
+                    let path = dir + "/" + item
+                    if item.hasSuffix(".app") {
+                        if let id = Bundle(path: path)?.bundleIdentifier, Mixer.isProAudio(id), found[id] == nil {
+                            found[id] = (id, (fm.displayName(atPath: path) as NSString).deletingPathExtension, path)
+                        }
+                    } else if depth < 2, !item.hasPrefix(".") {
+                        var isDir: ObjCBool = false
+                        if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue { visit(path, depth: depth + 1) }
+                    }
+                }
+            }
+            for root in roots { visit(root, depth: 0) }
+            let list = Array(found.values)
+            DispatchQueue.main.async { self?.installedProApps = list }
+        }
+    }
+
+    /// Excludes an app (it plays straight to its device, never tapped or listed) or takes it back.
+    func setExcluded(_ key: String, name: String, _ exclude: Bool) {
+        if exclude {
+            if Self.isProAudio(key) { included.remove(key) }
+            if !Self.isProAudio(key) { bypassed[key] = name }
+            settings[key] = nil
+            saveSettings()
+            replaceTap(key, with: nil)
+            refresh()
+        } else {
+            removeBypass(key)
+        }
+    }
+
+    // MARK: Equalizer
+
+    private func equalizerChanged(_ active: Set<String>) {
+        guard live else { return }
+        eqGeneration += 1
+        // Devices turned on: at once. Turned off: once the filters have glided back to flat.
+        eqTapDevices.formUnion(active)
+        if !active.isEmpty && permission != .granted { requestPermission() }
+        syncTaps()
+        guard !eqTapDevices.subtracting(active).isEmpty else { return }
+        let gen = eqGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, self.eqGeneration == gen else { return }
+            self.eqTapDevices = Equalizer.shared.activeDevices
+            self.syncEQTaps()
+        }
+    }
+
+    /// Taps (or untaps) the excluded apps for the equalizer. Each plays on the device it chose
+    /// itself (a music app on its interface), never moved to the system output.
+    private func syncEQTaps() {
+        guard live else { return }
+        let want = !eqTapDevices.isEmpty && permission == .granted
+        let now = Date()
+        for (key, app) in excluded {
+            let tapKey = Self.eqPrefix + key
+            let recent = app.playing || (app.lastPlayed.map { now.timeIntervalSince($0) < Self.linger } ?? false)
+            guard want, recent, !app.processes.isEmpty,
+                  // Unknown device: not tapped, so a music app is never moved off its interface.
+                  let target = outputUID(of: app.processes),
+                  eqTapDevices.contains(target) else {
+                if taps[tapKey] != nil || pending[tapKey] != nil { replaceTap(tapKey, with: nil) }
+                continue
+            }
+            if let tap = taps[tapKey], tap.processes == app.processes, tap.outputUID == target {
+                pending[tapKey] = nil
+                continue
+            }
+            createTap(for: tapKey, processes: app.processes, outputUID: target, gain: 1)
+        }
+        // Excluded apps that quit (or were taken back into Levels).
+        for key in Set(taps.keys).union(pending.keys) where key.hasPrefix(Self.eqPrefix) {
+            if excluded[String(key.dropFirst(Self.eqPrefix.count))] == nil { replaceTap(key, with: nil) }
+        }
+    }
+
+    /// The output device an app's processes play on, if Core Audio says and it is still there.
+    private func outputUID(of processes: [AudioObjectID]) -> String? {
+        for p in processes {
+            let ids = HAL.array(p, HAL.address(kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput), of: AudioObjectID.self)
+            for id in ids {
+                if let uid = HAL.uid(of: id), devices.outputs.contains(where: { $0.uid == uid }) { return uid }
+            }
+        }
+        return nil
     }
 
     // MARK: Processes
@@ -277,8 +504,19 @@ final class Mixer: ObservableObject {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let processes = ProcessList.read()
         var groups: [String: (owner: AppOwner, objects: [AudioObjectID], playing: Bool)] = [:]
+        var excludedNow: [String: ExcludedApp] = [:]
+        let now = Date()
         for p in processes where p.pid != ownPID {
-            guard let owner = AppOwner.of(p), owner.pid != ownPID, !isBypassed(owner.key) else { continue }
+            guard let owner = AppOwner.of(p), owner.pid != ownPID else { continue }
+            if isBypassed(owner.key) {
+                var x = excludedNow[owner.key] ?? ExcludedApp(name: owner.name, path: owner.path, processes: [], playing: false,
+                                                                     lastPlayed: excluded[owner.key]?.lastPlayed)
+                x.processes.append(p.objectID)
+                x.playing = x.playing || p.isRunningOutput
+                if p.isRunningOutput { x.lastPlayed = now }
+                excludedNow[owner.key] = x
+                continue
+            }
             var g = groups[owner.key] ?? (owner, [], false)
             g.objects.append(p.objectID)
             g.playing = g.playing || p.isRunningOutput
@@ -301,9 +539,12 @@ final class Mixer: ObservableObject {
             }
         }
 
+        for key in excludedNow.keys { excludedNow[key]?.processes.sort() }
+        excluded = excludedNow
+        syncEQTaps()
+
         var byKey = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0) })
         var result: [AppEntry] = []
-        let now = Date()
         for (key, g) in groups {
             let entry = byKey.removeValue(forKey: key) ?? AppEntry(
                 key: key, name: g.owner.name,
@@ -332,6 +573,7 @@ final class Mixer: ObservableObject {
 
     private func syncTaps() {
         for entry in entries { applyTap(for: entry) }
+        syncEQTaps()
     }
 
     private func applyTap(for entry: AppEntry) {

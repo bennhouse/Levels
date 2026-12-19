@@ -7,6 +7,11 @@ if let index = CommandLine.arguments.firstIndex(of: "--snapshot"), index + 1 < C
 if CommandLine.arguments.contains("--selftest-rows") {
     exit(RowsTest.run())
 }
+if let index = CommandLine.arguments.firstIndex(of: "--driver-test") {
+    exit(DriverTest.run(arguments: Array(CommandLine.arguments[(index + 1)...])))
+}
+if CommandLine.arguments.contains("--driver-crash-test") { exit(DriverCrashTest.run()) }
+if CommandLine.arguments.contains("--driver-state") { exit(DriverCrashTest.state()) }
 if let index = CommandLine.arguments.firstIndex(of: "--tap-test") {
     exit(TapTest.run(arguments: Array(CommandLine.arguments[(index + 1)...])))
 }

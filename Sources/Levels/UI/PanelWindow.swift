@@ -16,6 +16,15 @@ final class PanelWindow: NSPanel {
     static let fadeOutDuration: TimeInterval = 0.22
 
     var onClose: (() -> Void)?
+    /// The frame the window is animating to, while it does.
+    private var resizeTarget: NSRect?
+    /// The frame the window shrinks to while it follows the closing equalizer.
+    private var followTarget: NSRect?
+    /// Paces the following to the display: one frame change per screen refresh.
+    private var followLink: CADisplayLink?
+
+    /// The equalizer's height as SwiftUI draws it, frame by frame.
+    nonisolated(unsafe) static var eqDrawnHeight: CGFloat = 0
     private let hosting: NSHostingView<AnyView>
     /// Set while the closing fade runs; the panel is still on screen but already closed.
     private(set) var isFadingOut = false
@@ -43,13 +52,19 @@ final class PanelWindow: NSPanel {
         effect.cornerRadius = Self.cornerRadius
         contentView = effect
 
+        // The content hangs from the top in a view taller than any panel, whose size never changes:
+        // the window clips it. When the content grows (the equalizer opening), nothing in AppKit
+        // moves or resizes at once; SwiftUI animates the content and the window follows. (Sized to
+        // the content, the view grew in one step under SwiftUI's animation and the content jumped.)
+        hosting.sizingOptions = [.intrinsicContentSize]
         hosting.translatesAutoresizingMaskIntoConstraints = false
+        effect.clipsToBounds = true
         effect.addSubview(hosting)
         NSLayoutConstraint.activate([
             hosting.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
             hosting.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
             hosting.topAnchor.constraint(equalTo: effect.topAnchor),
-            hosting.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
+            hosting.heightAnchor.constraint(equalToConstant: Self.contentCanvas),
         ])
 
         let border = BorderView()
@@ -72,8 +87,14 @@ final class PanelWindow: NSPanel {
         onClose?()
     }
 
+    /// The content's frame in the window (development aid).
+    var hostingFrame: NSRect { hosting.frame }
+
+    /// Height of the view the content hangs in: more than any panel can be.
+    private static let contentCanvas: CGFloat = 1600
+
     var fittingHeight: CGFloat {
-        hosting.fittingSize.height
+        hosting.intrinsicContentSize.height
     }
 
     /// Shows the panel under the status item, its left edge on the item's left edge.
@@ -85,6 +106,8 @@ final class PanelWindow: NSPanel {
         isFadingOut = false
         ignoresMouseEvents = false
         animationBehavior = .utilityWindow
+        resizeTarget = nil
+        stopFollowing()
         setFrame(frame(below: statusWindow), display: true)
         alphaValue = 1
         makeKeyAndOrderFront(nil)
@@ -123,15 +146,59 @@ final class PanelWindow: NSPanel {
         // A move means the screen coordinates changed (another display came or went): the
         // panel is already in the right place on screen, so it just follows, without sliding.
         let sameAnchor = abs(target.minX - frame.minX) < 1 && abs(target.maxY - frame.maxY) < 1
+        if animated && sameAnchor && target.height < frame.height && !Equalizer.shared.open && Self.eqDrawnHeight > 0.5 {
+            // The equalizer is closing. The window follows the height SwiftUI draws, frame by
+            // frame: with an animation of its own it ran ahead of the content, and its bottom
+            // edge, moving in steps, cut into the EQ button, which seemed to hop up.
+            resizeTarget = nil
+            followTarget = target
+            if followLink == nil, let view = contentView {
+                let link = view.displayLink(target: self, selector: #selector(followContent))
+                link.add(to: .main, forMode: .common)
+                followLink = link
+            }
+            // In case SwiftUI stops reporting before the end.
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.resizeDuration + 0.15) { [weak self] in
+                guard let self, self.followTarget == target else { return }
+                self.stopFollowing()
+                if self.frame != target { self.setFrame(target, display: true) }
+            }
+            return
+        }
+        stopFollowing()
         if animated && sameAnchor {
+            // Already gliding there: a new animation would start the curve over (several in a
+            // row, while the mixer updates, made the panel's bottom move in little hops).
+            if resizeTarget == target { return }
+            resizeTarget = target
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = Self.resizeDuration
                 context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 animator().setFrame(target, display: true)
+            } completionHandler: { [weak self] in
+                if self?.resizeTarget == target { self?.resizeTarget = nil }
             }
         } else {
+            resizeTarget = nil
             setFrame(target, display: true)
         }
+    }
+
+    @objc private func followContent() {
+        guard let target = followTarget else { stopFollowing(); return }
+        var f = target
+        f.size.height = (target.height + max(0, Self.eqDrawnHeight)).rounded()
+        f.origin.y = target.maxY - f.height
+        if Self.eqDrawnHeight <= 0.5 { f = target; stopFollowing() }
+        if abs(f.height - frame.height) >= 1 || f.height == target.height && frame != target {
+            setFrame(f, display: false)
+        }
+    }
+
+    private func stopFollowing() {
+        followTarget = nil
+        followLink?.invalidate()
+        followLink = nil
     }
 
     private func frame(below statusWindow: NSWindow) -> NSRect {
@@ -153,6 +220,8 @@ final class PanelWindow: NSPanel {
         var newFrame = frame
         newFrame.origin.y = frame.maxY - height
         newFrame.size.height = height
+        resizeTarget = nil
+        stopFollowing()
         if animated {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = Self.resizeDuration

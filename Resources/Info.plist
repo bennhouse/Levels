@@ -17,15 +17,17 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3</string>
+	<string>1.4</string>
 	<key>CFBundleVersion</key>
-	<string>4</string>
+	<string>5</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Levels reads the sound apps play to the Levels device, to play it on your speakers. Nothing is recorded or saved, and no microphone is used.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Levels changes the volume of each app by passing its sound through Levels on its way to the speakers. Nothing is recorded or saved.</string>
 	<key>NSHighResolutionCapable</key>

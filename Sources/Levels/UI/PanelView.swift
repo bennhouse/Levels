@@ -8,6 +8,8 @@ struct PanelView: View {
     @ObservedObject var shortcuts: ShortcutSettings
     var onOpenSettings: () -> Void = {}
     var onOpenSoundSettings: () -> Void = {}
+    /// Not observed here: only the equalizer's own views redraw when a knob turns.
+    var eq: Equalizer = .shared
 
     static let width: CGFloat = 298
     /// Rows shown before the app list scrolls.
@@ -18,6 +20,7 @@ struct PanelView: View {
             outputSection
             inputSection
             appsSection
+            EQArea(eq: eq)
 
             Rectangle()
                 .fill(Color.primary.opacity(0.13))
@@ -29,12 +32,15 @@ struct PanelView: View {
                 IconButton(symbol: "gearshape", help: "Levels Settings… (⌘,)", size: 13, action: onOpenSettings)
                 IconButton(symbol: "speaker.wave.2", help: "Sound Settings…", size: 13, action: onOpenSoundSettings)
                 Spacer()
+                EQChip(eq: eq)
             }
             .padding(.horizontal, 10)
             .padding(.top, 5)
             .padding(.bottom, 6)
         }
         .frame(width: Self.width)
+        // Never squeezed by the window while it animates: the window only ever clips the bottom.
+        .fixedSize(horizontal: false, vertical: true)
         .frame(maxHeight: .infinity, alignment: .top)
     }
 
@@ -124,6 +130,35 @@ struct PanelView: View {
     private func emptyText(hidden: Int) -> String {
         if hidden == 0 { return "No apps are playing sound" }
         return hidden == 1 ? "1 app playing at full volume" : "\(hidden) apps playing at full volume"
+    }
+}
+
+/// The equalizer section. Always laid out, at its own height; opening and closing animate the
+/// height it takes in the panel (0 when closed) with the same curve and duration as the window,
+/// so the footer slides with the panel's bottom edge and nothing above it is ever squeezed.
+private struct EQArea: View {
+    @ObservedObject var eq: Equalizer
+    @State private var height: CGFloat = 0
+
+    var body: some View {
+        if EQKnob.snapshot {
+            // Snapshots lay out once: the measured height would come too late.
+            if eq.open { EQSection(eq: eq) }
+        } else {
+            animated
+        }
+    }
+
+    private var animated: some View {
+        EQSection(eq: eq)
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+            .modifier(EQDrawnHeight(value: eq.open ? height : 0))
+            .frame(height: eq.open ? height : 0, alignment: .top)
+            .clipped()
+            .opacity(eq.open ? 1 : 0)
+            .allowsHitTesting(eq.open)
+            .accessibilityHidden(!eq.open)
     }
 }
 
@@ -244,4 +279,19 @@ struct AppRow: View {
             mixer.set(entry) { $0.outputUID = device?.uid }
         }
     }
+}
+
+/// Reports the equalizer's height as SwiftUI draws it, frame by frame, so the panel can follow
+/// it while the equalizer closes (see `PanelWindow.place`).
+private struct EQDrawnHeight: ViewModifier, Animatable {
+    var value: CGFloat
+    var animatableData: CGFloat {
+        get { value }
+        set {
+            value = newValue
+            PanelWindow.eqDrawnHeight = newValue
+            DevLog.add(String(format: "drawn %.1f", newValue))
+        }
+    }
+    func body(content: Content) -> some View { content }
 }

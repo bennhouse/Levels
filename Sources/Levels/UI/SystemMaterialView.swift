@@ -16,6 +16,11 @@ final class SystemMaterialView: NSView {
     private let saturate: NSObject?
     private var fallback: NSVisualEffectView?
 
+    /// Top-left origin: the panel's content hangs from the top, so when it grows (the equalizer
+    /// opening) only its height changes, never its position. With the default bottom-left origin
+    /// it had to move down by the growth, and for a frame the old picture showed that far down.
+    override var isFlipped: Bool { true }
+
     override init(frame: NSRect) {
         let backdropClass = NSClassFromString("CABackdropLayer") as? CALayer.Type
         backdrop = backdropClass?.init()

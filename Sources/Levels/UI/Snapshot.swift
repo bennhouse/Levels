@@ -30,7 +30,9 @@ enum Snapshot {
         }
         if args.contains("--none") { entries = [] }
         let mixer = Mixer(mock: entries, devices: devices, showAll: !args.contains("--collapsed"))
-        let view = PanelView(devices: devices, mixer: mixer, shortcuts: ShortcutSettings())
+        EQKnob.snapshot = true
+        let eq = Equalizer(mock: args.contains("--eq") ? [2.5, 0, -1.5] : [0, 0, 0], on: true, open: args.contains("--eq"))
+        let view = PanelView(devices: devices, mixer: mixer, shortcuts: ShortcutSettings(), eq: eq)
             .environment(\.colorScheme, dark ? .dark : .light)
             .background(dark ? Color(white: 0.17) : Color(white: 0.80))
 

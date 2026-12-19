@@ -64,12 +64,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         devices.start()
         mixer.start()
-        for publisher in [devices.objectWillChange.eraseToAnyPublisher(), mixer.objectWillChange.eraseToAnyPublisher()] {
+        for publisher in [devices.objectWillChange.eraseToAnyPublisher(), mixer.objectWillChange.eraseToAnyPublisher(),
+                          Equalizer.shared.$open.map { _ in () }.eraseToAnyPublisher()] {
             publisher
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
+                    // receive(on:) already runs this after the change (objectWillChange comes
+                    // before it): one hop, so the window starts with the content's animation.
                     guard let self, self.panel.isShown else { return }
-                    DispatchQueue.main.async { self.followAnchor(animated: true) }
+                    self.followAnchor(animated: true)
                 }
                 .store(in: &cancellables)
         }
@@ -124,6 +127,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if env["LEVELS_APPEARANCE"] == "dark" { NSApp.appearance = NSAppearance(named: .darkAqua) }
             let delay = Double(env["LEVELS_OPEN_DELAY"] ?? "") ?? 1
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.openPanel() }
+            if let path = env["LEVELS_EQ_ANIMATION_LOG"] {
+                // Development aid: opens then closes the equalizer, logging the panel's height
+                // against the content's every 10 ms, and the window number for screenshots.
+                DevLog.enabled = true
+                DevLog.t0 = CACurrentMediaTime()
+                let timer = Timer(timeInterval: 0.01, repeats: true) { _ in
+                    let f = self.panel.frame, h = self.panel.hostingFrame
+                    DevLog.add(String(format: "tick window %.1f content %.1f open %@ top %.1f bottom %.1f hostY %.1f hostH %.1f",
+                                        f.height, self.panel.fittingHeight,
+                                        Equalizer.shared.open ? "1" : "0", f.maxY, f.minY, h.minY, h.height))
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                let realClose = env["LEVELS_EQ_REAL_CLOSE"] != nil
+                if realClose { Equalizer.shared.set(.body, -3); Equalizer.shared.setOn(true) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay + 1) {
+                    DevLog.add("open")
+                    withAnimation(.easeInOut(duration: PanelWindow.resizeDuration)) { Equalizer.shared.open = true }
+                }
+                if realClose {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay + (Double(env["LEVELS_EQ_OFF_AT"] ?? "") ?? 2.6)) {
+                        DevLog.add("off"); Equalizer.shared.setOn(false)
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay + 3) {
+                    DevLog.add("close")
+                    withAnimation(.easeInOut(duration: PanelWindow.resizeDuration)) { Equalizer.shared.open = false }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay + 5) {
+                    timer.invalidate()
+                    try? DevLog.lines.joined(separator: "\n").write(toFile: path, atomically: true, encoding: .utf8)
+                }
+            }
             return
         }
     }
@@ -287,6 +322,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         reset.isEnabled = !mixer.pinnedEntries.isEmpty
         menu.addItem(reset)
 
+        // Excluded apps play straight to their device: never tapped, no added delay (the
+        // equalizer, while it changes the sound, is the one exception).
+        let excludedItem = NSMenuItem(title: "Excluded Apps", action: nil, keyEquivalent: "")
+        let excludedMenu = NSMenu()
+        let note = NSMenuItem(title: "Checked apps play straight to their device (EQ off: no delay)", action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        excludedMenu.addItem(note)
+        excludedMenu.addItem(.separator())
+        let items = mixer.exclusionItems
+        if items.isEmpty {
+            let none = NSMenuItem(title: "No apps are playing sound", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            excludedMenu.addItem(none)
+        }
+        for item in items {
+            let mi = NSMenuItem(title: item.name, action: #selector(toggleExcluded(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.state = item.excluded ? .on : .off
+            mi.representedObject = [item.key, item.name]
+            if let icon = item.icon?.copy() as? NSImage {
+                icon.size = NSSize(width: 16, height: 16)
+                mi.image = icon
+            }
+            excludedMenu.addItem(mi)
+        }
+        excludedItem.submenu = excludedMenu
+        menu.addItem(excludedItem)
+
         menu.addItem(.separator())
         let login = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         login.target = self
@@ -312,6 +375,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleMic() { devices.toggleMicMute() }
+
+    @objc private func toggleExcluded(_ sender: NSMenuItem) {
+        guard let info = sender.representedObject as? [String], info.count == 2 else { return }
+        mixer.setExcluded(info[0], name: info[1], sender.state != .on)
+    }
 
     @objc private func resetAll() {
         for entry in mixer.pinnedEntries { mixer.reset(entry) }

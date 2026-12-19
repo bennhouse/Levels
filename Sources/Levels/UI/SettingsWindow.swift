@@ -90,7 +90,7 @@ struct SettingsView: View {
                         }
                         .frame(width: detailWidth)
                     }
-                    Text("Logic Pro, MainStage, GarageBand and other music apps always play straight to their audio interface: Levels never taps them, adds no delay and doesn't list them. To add another app, right-click its row in the panel and choose Bypass Levels.")
+                    Text("Logic Pro, MainStage, GarageBand and other music apps are excluded by default. Excluded apps play straight to their device: Levels doesn't list them and adds no delay, except while the equalizer changes the sound on their device. To exclude an app, right-click its row in the panel, or use Excluded Apps in the menu bar icon's right-click menu.")
                         .font(.caption).foregroundStyle(.secondary)
                         .frame(width: detailWidth, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
